@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Forum Cleaner (spaces.im)
 // @namespace    forum-cleaner
-// @version      2.1
+// @version      2.2
 // @author       @https
 // @homepageURL  https://spaces.im/mysite/index/https/?Link_id=1437335
 // @description  Массовое удаление тем в разделах форума: панель, прогресс, настройки, повторы при ошибках
@@ -16,8 +16,8 @@
   if (window.__forumCleaner) { window.__forumCleaner.toggle(); return; }
 
   /* ───────────── настройки ───────────── */
-  const LS = 'fc_settings_v2';
-  const DEF = { conc: 4, delay: 150, retries: 3, skipPinned: true, skipClosed: false, dryRun: false, skipIds: '' };
+  const LS = 'fc_settings_v3';
+  const DEF = { conc: 2, delay: 300, gap: 250, retries: 4, skipPinned: true, skipClosed: false, dryRun: false, skipIds: '' };
   const S = { ...DEF };
   try { Object.assign(S, JSON.parse(localStorage.getItem(LS) || '{}')); } catch (e) {}
   const save = () => { try { localStorage.setItem(LS, JSON.stringify(S)); } catch (e) {} };
@@ -41,15 +41,41 @@
   }
 
   /* ───────────── сеть ───────────── */
-  async function http(url, tries = 4) {
+  let nextSlot = 0, cool = 0, lvl = 0, okStreak = 0;
+  const FLOOD = /слишком\s+(часто|много)|не\s+так\s+быстро|подождите\s+\d+|too many requests|flood/i;
+  const effConc = () => Math.max(1, S.conc - Math.floor(lvl / 2));
+
+  async function slot() {
+    const now = Date.now();
+    const t = Math.max(now, nextSlot, cool);
+    nextSlot = t + S.gap + lvl * 150;
+    if (t > now) await sleep(t - now);
+  }
+  function limited(why, retryAfter) {
+    lvl = Math.min(lvl + 1, 8); okStreak = 0;
+    const wait = Math.min(60, retryAfter || 4 * Math.pow(2, lvl - 1));
+    cool = Math.max(cool, Date.now() + wait * 1000);
+    log('⏳ ' + why + ' — пауза ' + wait + ' с, замедляюсь');
+  }
+
+  async function http(url, tries = 5) {
     let err;
     for (let i = 0; i < tries; i++) {
+      await slot();
       try {
         const r = await fetch(url, { credentials: 'include', cache: 'no-store' });
-        if (r.ok) return await r.text();
-        err = new Error('HTTP ' + r.status);
-      } catch (e) { err = e; }
-      await sleep(400 * (i + 1) * (i + 1));
+        if (r.status === 429 || r.status === 503) {
+          limited('сайт ответил ' + r.status, parseInt(r.headers.get('Retry-After'), 10) || 0);
+          err = new Error('HTTP ' + r.status); continue;
+        }
+        if (!r.ok) { err = new Error('HTTP ' + r.status); await sleep(500 * (i + 1)); continue; }
+        const text = await r.text();
+        if (text.length < 6000 && FLOOD.test(text)) {
+          limited('сайт просит подождать'); err = new Error('лимит запросов'); continue;
+        }
+        if (++okStreak >= 25 && lvl > 0) { lvl--; okStreak = 0; }
+        return text;
+      } catch (e) { err = e; await sleep(500 * (i + 1)); }
     }
     throw err;
   }
@@ -90,10 +116,10 @@
   }
 
   async function delTopic(id) {
-    const doc = parse(await http(location.origin + '/forums/topic_delete/?Id=' + id + '&Tp=1', 3));
+    const doc = parse(await http(location.origin + '/forums/topic_delete/?Id=' + id + '&Tp=1', 5));
     const yes = doc.querySelector('a[href*="Sure=1"]');
     if (!yes) throw new Error('нет ссылки «Да» (нет прав / сессия?)');
-    await http(new URL(yes.getAttribute('href'), location.origin).href, 3);
+    await http(new URL(yes.getAttribute('href'), location.origin).href, 5);
   }
 
   /* ───────────── движок ───────────── */
@@ -126,10 +152,10 @@
     let pending = [];
     const fail = t => {
       failed.add(t.id); st.failed++; st.failedList.push(t);
-      log('✗ сдаюсь: ' + t.title + ' (' + t.id + ')');
+      log('✗ не удалилась: ' + t.title + ' (' + t.id + ')');
     };
     while (true) {
-      if (await gate()) return;
+      if (await gate()) { if (pending.length) log('Не проверено: ' + pending.length + ' — запусти ещё раз, проверю'); return; }
       // сканируем с первой страницы, пока не найдём что удалять
       const seen = new Set(), visited = new Set();
       let cands = [], u = f.url;
@@ -142,34 +168,35 @@
         u = p.next;
         if (await gate()) return;
       }
-      // проверяем то, что «удалили» в прошлом проходе
+      // проверяем то, что отправили на удаление в прошлом проходе
       for (const t of pending) {
-        if (!seen.has(t.id)) continue;
-        st.deleted--;
+        if (!seen.has(t.id)) { st.deleted++; log('✓ ' + t.title); continue; }
         const n = (tries.get(t.id) || 0) + 1;
         tries.set(t.id, n);
         if (n >= S.retries) fail(t);
-        else log('↻ осталась, повторю: ' + t.title);
+        else log('↻ осталась в списке, повторю: ' + t.title);
       }
       pending = [];
+      render();
       cands = cands.filter(t => !failed.has(t.id));
       if (!cands.length) return;
 
-      for (let i = 0; i < cands.length; i += S.conc) {
+      let i = 0;
+      while (i < cands.length) {
         if (await gate()) return;
-        const batch = cands.slice(i, i + S.conc);
+        const n = effConc();
+        const batch = cands.slice(i, i + n); i += n;
         let errs = 0;
         await Promise.all(batch.map(async t => {
           try {
             await delTopic(t.id);
-            st.deleted++; pending.push(t);
-            log('✓ ' + t.title);
+            pending.push(t);
           } catch (e) {
             errs++;
-            const n = (tries.get(t.id) || 0) + 1;
-            tries.set(t.id, n);
+            const k = (tries.get(t.id) || 0) + 1;
+            tries.set(t.id, k);
             log('! ' + t.title + ': ' + e.message);
-            if (n >= S.retries) fail(t);
+            if (k >= S.retries) fail(t);
           }
         }));
         render();
@@ -181,6 +208,7 @@
   async function start(forums) {
     if (run.state !== 'idle') return;
     Object.assign(st, { found: 0, deleted: 0, failed: 0, skipped: 0, t0: Date.now(), failedList: [] });
+    lvl = 0; okStreak = 0; cool = 0;
     run.state = 'running'; render();
     try {
       log('Сканирую темы…');
@@ -195,13 +223,18 @@
         log('ПРОБНЫЙ ЗАПУСК: ничего не удалено. Было бы удалено: ' + st.found);
       } else {
         st.t0 = Date.now();
+        let left = 0;
         for (const f of forums) {
           if (run.state === 'stopping') break;
           log('Раздел: ' + f.name);
           await cleanForum(f);
+          if (run.state === 'stopping') break;
+          const r = await countForum(f);           // честная проверка в конце
+          left += r.n;
+          log(f.name + ': осталось ' + r.n + (r.n ? ' — нажми Старт ещё раз' : ' — пусто ✔'));
         }
+        log('Итог: удалено ' + st.deleted + ', ошибок ' + st.failed + ', осталось ' + left + (run.state === 'stopping' ? ' (остановлено)' : ''));
       }
-      log('Готово. Удалено: ' + st.deleted + ', ошибок: ' + st.failed + (run.state === 'stopping' ? ' (остановлено)' : ''));
     } catch (e) {
       log('Стоп: ' + e.message);
     }
@@ -235,7 +268,7 @@
 
   /* ───────────── интерфейс ───────────── */
   const AUTHOR_URL = 'https://spaces.im/mysite/index/https/?Link_id=1437335';
-  const VERSION = '2.1';
+  const VERSION = '2.2';
   const POS_KEY = 'fc_pos_v1';
 
   const IC = {
@@ -356,13 +389,14 @@
         <summary>Настройки ${IC.chev}</summary>
         <div class="set">
           <div class="sl"><div class="t"><span>Параллельных запросов</span><output id="o_conc"></output></div><input type="range" data-k="conc" data-o="o_conc" min="1" max="10" step="1"></div>
+          <div class="sl"><div class="t"><span>Интервал между запросами, мс</span><output id="o_gap"></output></div><input type="range" data-k="gap" data-o="o_gap" min="0" max="2000" step="50"></div>
           <div class="sl"><div class="t"><span>Пауза между пачками, мс</span><output id="o_delay"></output></div><input type="range" data-k="delay" data-o="o_delay" min="0" max="3000" step="50"></div>
           <div class="sl"><div class="t"><span>Попыток на тему</span><output id="o_retries"></output></div><input type="range" data-k="retries" data-o="o_retries" min="1" max="10" step="1"></div>
           <label class="sw"><span>Не трогать закреплённые</span><input type="checkbox" data-k="skipPinned"><i></i></label>
           <label class="sw"><span>Не трогать закрытые</span><input type="checkbox" data-k="skipClosed"><i></i></label>
           <label class="sw"><span>Пробный запуск (только счёт)</span><input type="checkbox" data-k="dryRun"><i></i></label>
           <div><div class="t" style="font-size:13px;color:#c9c5ca;margin-bottom:6px">Не удалять ID тем</div><textarea data-k="skipIds" placeholder="22148499 22148479"></textarea></div>
-          <div class="hint">Если часть тем падает с ошибками — уменьши параллельность до 1–2 и увеличь паузу.</div>
+          <div class="hint">Скрипт сам замедляется, если сайт просит подождать. Если всё равно сыпятся ошибки — поставь параллельность 1 и интервал 500–1000.</div>
         </div>
       </details>
       <details class="card" open>
