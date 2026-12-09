@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Forum Cleaner (spaces.im)
 // @namespace    forum-cleaner
-// @version      2.2
+// @version      2.3
 // @author       @https
 // @homepageURL  https://spaces.im/mysite/index/https/?Link_id=1437335
 // @description  Массовое удаление тем в разделах форума: панель, прогресс, настройки, повторы при ошибках
@@ -24,7 +24,7 @@
 
   /* ───────────── состояние ───────────── */
   const run = { state: 'idle' }; // idle | running | paused | stopping
-  const st = { found: 0, deleted: 0, failed: 0, skipped: 0, t0: 0, failedList: [] };
+  const st = { found: 0, deleted: 0, failed: 0, skipped: 0, t0: 0, failedList: [], act: '' };
   const logLines = [];
   let ui = null;
 
@@ -62,8 +62,10 @@
     let err;
     for (let i = 0; i < tries; i++) {
       await slot();
+      const ctl = new AbortController();
+      const to = setTimeout(() => ctl.abort(), 25000);   // зависший запрос не должен вешать всё
       try {
-        const r = await fetch(url, { credentials: 'include', cache: 'no-store' });
+        const r = await fetch(url, { credentials: 'include', cache: 'no-store', signal: ctl.signal });
         if (r.status === 429 || r.status === 503) {
           limited('сайт ответил ' + r.status, parseInt(r.headers.get('Retry-After'), 10) || 0);
           err = new Error('HTTP ' + r.status); continue;
@@ -75,7 +77,20 @@
         }
         if (++okStreak >= 25 && lvl > 0) { lvl--; okStreak = 0; }
         return text;
-      } catch (e) { err = e; await sleep(500 * (i + 1)); }
+      } catch (e) {
+        err = ctl.signal.aborted ? new Error('таймаут 25 с') : e;
+        await sleep(500 * (i + 1));
+      } finally { clearTimeout(to); }
+    }
+    throw err;
+  }
+
+  // чтение списка с повторами, чтобы одна ошибка не убивала весь запуск
+  async function listRetry(u, path) {
+    let err;
+    for (let i = 0; i < 4; i++) {
+      try { return await listPage(u, path); }
+      catch (e) { err = e; log('! список не загрузился (' + e.message + '), попытка ' + (i + 1) + '/4'); await sleep(3000); }
     }
     throw err;
   }
@@ -136,7 +151,7 @@
     while (u && !visited.has(u) && visited.size < 1000) {
       if (await gate()) return { n, sk };
       visited.add(u);
-      const p = await listPage(u, f.path);
+      const p = await listRetry(u, f.path);
       for (const t of p.topics) {
         if (seen.has(t.id)) continue;
         seen.add(t.id);
@@ -157,11 +172,12 @@
     while (true) {
       if (await gate()) { if (pending.length) log('Не проверено: ' + pending.length + ' — запусти ещё раз, проверю'); return; }
       // сканируем с первой страницы, пока не найдём что удалять
+      st.act = 'читаю список…'; render();
       const seen = new Set(), visited = new Set();
       let cands = [], u = f.url;
       while (u && !visited.has(u) && visited.size < 1000) {
         visited.add(u);
-        const p = await listPage(u, f.path);
+        const p = await listRetry(u, f.path);
         p.topics.forEach(t => seen.add(t.id));
         cands = p.topics.filter(t => !skipReason(t) && !failed.has(t.id));
         if (cands.length) break;
@@ -170,7 +186,8 @@
       }
       // проверяем то, что отправили на удаление в прошлом проходе
       for (const t of pending) {
-        if (!seen.has(t.id)) { st.deleted++; log('✓ ' + t.title); continue; }
+        if (!seen.has(t.id)) continue;
+        st.deleted--;
         const n = (tries.get(t.id) || 0) + 1;
         tries.set(t.id, n);
         if (n >= S.retries) fail(t);
@@ -189,8 +206,11 @@
         let errs = 0;
         await Promise.all(batch.map(async t => {
           try {
+            st.act = 'удаляю: ' + t.title.slice(0, 28);
             await delTopic(t.id);
-            pending.push(t);
+            st.deleted++; pending.push(t);
+            log('→ ' + t.title);
+            render();
           } catch (e) {
             errs++;
             const k = (tries.get(t.id) || 0) + 1;
@@ -207,8 +227,9 @@
 
   async function start(forums) {
     if (run.state !== 'idle') return;
-    Object.assign(st, { found: 0, deleted: 0, failed: 0, skipped: 0, t0: Date.now(), failedList: [] });
+    Object.assign(st, { found: 0, deleted: 0, failed: 0, skipped: 0, t0: Date.now(), failedList: [], act: '' });
     lvl = 0; okStreak = 0; cool = 0;
+    st.act = 'считаю темы…';
     run.state = 'running'; render();
     try {
       log('Сканирую темы…');
@@ -238,6 +259,7 @@
     } catch (e) {
       log('Стоп: ' + e.message);
     }
+    st.act = '';
     run.state = 'idle'; render();
   }
 
@@ -268,7 +290,7 @@
 
   /* ───────────── интерфейс ───────────── */
   const AUTHOR_URL = 'https://spaces.im/mysite/index/https/?Link_id=1437335';
-  const VERSION = '2.2';
+  const VERSION = '2.3';
   const POS_KEY = 'fc_pos_v1';
 
   const IC = {
@@ -582,8 +604,8 @@
     else if (st.deleted > 0) {
       const mins = (Date.now() - st.t0) / 60000, speed = st.deleted / Math.max(mins, 0.01);
       const eta = Math.ceil((total - done) / Math.max(speed, 0.1));
-      meta = Math.round(speed) + ' тем/мин · осталось ~' + eta + ' мин';
-    } else meta = 'Работаю…';
+      meta = Math.round(speed) + ' тем/мин · осталось ~' + eta + ' мин' + (st.act ? ' · ' + st.act : '');
+    } else meta = st.act || 'Работаю…';
     ui.meta.textContent = meta;
     const idle = run.state === 'idle';
     if (!armed) {
